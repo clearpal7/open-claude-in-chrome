@@ -77,7 +77,7 @@ export const TOOLS = [
   {
     name: "computer",
     description:
-      "Use a mouse and keyboard to interact with a web browser, and take screenshots. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.\n* Whenever you intend to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.\n* If you tried clicking on a program or link but it failed to load, even after waiting, try adjusting your click location so that the tip of the cursor visually falls on the element that you want to click.\n* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.",
+      "Use a mouse and keyboard to interact with a web browser, and take screenshots. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.\n* Whenever you intend to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.\n* If you tried clicking on a program or link but it failed to load, even after waiting, try adjusting your click location so that the tip of the cursor visually falls on the element that you want to click.\n* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.\n* When the page shows a press-and-hold captcha (a \"PRESS & HOLD\" button, or \"Are you a person or a robot?\"), use `press_and_hold`. A normal click lets go immediately and will not pass it.",
     paramShape: {
       action: z
         .enum([
@@ -93,10 +93,11 @@ export const TOOLS = [
           "left_click_drag",
           "zoom",
           "scroll_to",
-          "hover"
+          "hover",
+          "press_and_hold"
         ])
         .describe(
-          "The action to perform:\n* `left_click`: Click the left mouse button at the specified coordinates.\n* `right_click`: Click the right mouse button at the specified coordinates to open context menus.\n* `double_click`: Double-click the left mouse button at the specified coordinates.\n* `triple_click`: Triple-click the left mouse button at the specified coordinates.\n* `type`: Type a string of text.\n* `screenshot`: Take a screenshot of the screen.\n* `wait`: Wait for a specified number of seconds.\n* `scroll`: Scroll up, down, left, or right at the specified coordinates.\n* `key`: Press a specific keyboard key.\n* `left_click_drag`: Drag from start_coordinate to coordinate.\n* `zoom`: Take a screenshot of a specific region for closer inspection.\n* `scroll_to`: Scroll an element into view using its element reference ID from read_page or find tools.\n* `hover`: Move the mouse cursor to the specified coordinates or element without clicking. Useful for revealing tooltips, dropdown menus, or triggering hover states."
+          "The action to perform:\n* `left_click`: Click the left mouse button at the specified coordinates.\n* `right_click`: Click the right mouse button at the specified coordinates to open context menus.\n* `double_click`: Double-click the left mouse button at the specified coordinates.\n* `triple_click`: Triple-click the left mouse button at the specified coordinates.\n* `type`: Type a string of text.\n* `screenshot`: Take a screenshot of the screen.\n* `wait`: Wait for a specified number of seconds.\n* `scroll`: Scroll up, down, left, or right at the specified coordinates.\n* `key`: Press a specific keyboard key.\n* `left_click_drag`: Drag from start_coordinate to coordinate.\n* `zoom`: Take a screenshot of a specific region for closer inspection.\n* `scroll_to`: Scroll an element into view using its element reference ID from read_page or find tools.\n* `hover`: Move the mouse cursor to the specified coordinates or element without clicking. Useful for revealing tooltips, dropdown menus, or triggering hover states.\n* `press_and_hold`: Press the left mouse button and keep it down for `duration` seconds (default 8). Use this for a press-and-hold captcha (\"PRESS & HOLD\", \"Are you a person or a robot?\"). With no coordinate and no ref, the button is located in the page, including frames. If the page says to try again, call it once more with a longer duration."
         ),
       tabId: z
         .number()
@@ -109,7 +110,7 @@ export const TOOLS = [
         .max(2)
         .optional()
         .describe(
-          "(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates. Required for `left_click`, `right_click`, `double_click`, `triple_click`, and `scroll`. For `left_click_drag`, this is the end position."
+          "(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates. Required for `left_click`, `right_click`, `double_click`, `triple_click`, and `scroll`. For `left_click_drag`, this is the end position. For `press_and_hold`, optional: when omitted, the press-and-hold button is found in the page."
         ),
       duration: z
         .number()
@@ -117,7 +118,7 @@ export const TOOLS = [
         .max(30)
         .optional()
         .describe(
-          "The number of seconds to wait. Required for `wait`. Maximum 30 seconds."
+          "Seconds to wait for `wait` (required there), or seconds to keep the mouse button down for `press_and_hold` (optional, default 8). Maximum 30 seconds."
         ),
       modifiers: z
         .string()
