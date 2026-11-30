@@ -830,6 +830,203 @@ async function dispatchMouse(tabId, type, x, y, opts = {}) {
   );
 }
 
+// Locate a press-and-hold captcha button in one frame. Runs inside the page
+// via scripting.executeScript, so it must stay self-contained: no references
+// to anything declared outside this function.
+function findPressHoldInFrame() {
+  try {
+    const RE = /press\s*(?:&|and|\+|＆)\s*hold|길게\s*누르|누르고\s*있/i;
+    function directText(el) {
+      let s = "";
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) s += n.textContent;
+      }
+      return s.replace(/\s+/g, " ").trim();
+    }
+    function box(el) {
+      if (!el || el.nodeType !== 1) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12) return null;
+      if (r.width > innerWidth * 0.85 && r.height > innerHeight * 0.5) return null;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return null;
+      return r;
+    }
+    const hits = [];
+    function visit(el) {
+      if (!el || el.nodeType !== 1) return;
+      const aria = el.getAttribute("aria-label") || "";
+      const title = el.getAttribute("title") || "";
+      const value = "value" in el && el.value != null ? String(el.value) : "";
+      const direct = directText(el);
+      const inner = (el.innerText || "").replace(/\s+/g, " ").trim();
+      // The phrase has to be the control's own label, not a paragraph that
+      // happens to mention it. A page-sized wrapper fails box() as well.
+      const sources = [aria, title, value, direct]
+        .map((s) => s.replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      const shortLabel = sources.some((s) => s.length <= 60 && RE.test(s));
+      const shortInner = inner.length > 0 && inner.length <= 60 && RE.test(inner);
+      if ((shortLabel || shortInner) && box(el)) hits.push(el);
+      if (el.shadowRoot) {
+        for (const child of el.shadowRoot.children) visit(child);
+      }
+      for (const child of el.children) visit(child);
+    }
+    if (document.body) visit(document.body);
+    if (!hits.length) return null;
+    hits.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return ra.width * ra.height - rb.width * rb.height;
+    });
+    let target = hits[0];
+    const host = target.closest && target.closest("button, [role='button'], a, input");
+    if (host && box(host)) target = host;
+    try {
+      target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch {}
+    const r = target.getBoundingClientRect();
+    const text = (target.innerText || directText(target) || target.getAttribute("aria-label") || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+    return {
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      text,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Sum iframe offsets from a child frame up to the top viewport. A cross-origin
+// frame cannot see its own frame element, so each ancestor reports the iframe
+// whose src (or same-origin location) is the child.
+async function frameViewportOffset(tabId, frameId) {
+  let self;
+  try {
+    [self] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: () => location.href,
+    });
+  } catch {
+    return null;
+  }
+  let cursorUrl = self?.result;
+  if (!cursorUrl) return null;
+  let ox = 0;
+  let oy = 0;
+  const seen = new Set();
+  for (let depth = 0; depth < 6; depth++) {
+    if (seen.has(cursorUrl)) return null;
+    seen.add(cursorUrl);
+    let parents;
+    try {
+      parents = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: (childUrl) => {
+          const list = [];
+          for (const iframe of document.querySelectorAll("iframe, frame")) {
+            let src = "";
+            try { src = iframe.src || ""; } catch {}
+            let href = "";
+            try { href = iframe.contentWindow.location.href; } catch {}
+            if ((href && href === childUrl) || (src && src === childUrl)) {
+              const r = iframe.getBoundingClientRect();
+              list.push({
+                left: r.left + iframe.clientLeft,
+                top: r.top + iframe.clientTop,
+                href: location.href,
+              });
+            }
+          }
+          return list;
+        },
+        args: [cursorUrl],
+      });
+    } catch {
+      return null;
+    }
+    let match = null;
+    for (const p of parents || []) {
+      const list = p.result || [];
+      if (list.length && (p.frameId || 0) !== frameId) {
+        match = { rect: list[0], frameId: p.frameId || 0 };
+        break;
+      }
+    }
+    // A missing parent means the offset is incomplete. Clicking at a partial
+    // sum would land off the button, so report unmapped instead.
+    if (!match) return null;
+    ox += match.rect.left;
+    oy += match.rect.top;
+    if (!match.frameId) return { x: ox, y: oy };
+    cursorUrl = match.rect.href;
+  }
+  return null;
+}
+
+// Find the press-and-hold button and return top-viewport coordinates.
+// `unmapped` means it was seen inside a frame whose position could not be
+// translated, so a click at x,y would miss.
+async function locatePressHold(tabId) {
+  let injected;
+  try {
+    injected = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: findPressHoldInFrame,
+    });
+  } catch {
+    try {
+      injected = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: findPressHoldInFrame,
+      });
+    } catch {
+      return null;
+    }
+  }
+  const hits = (injected || []).filter((r) => r && r.result && Number.isFinite(r.result.x) && Number.isFinite(r.result.y));
+  if (!hits.length) return null;
+  hits.sort((a, b) => (a.frameId || 0) - (b.frameId || 0));
+  const hit = hits[0];
+  const frameId = hit.frameId || 0;
+  if (!frameId) return { ...hit.result, frameId: 0 };
+  const offset = await frameViewportOffset(tabId, frameId);
+  if (!offset) return { ...hit.result, frameId, unmapped: true };
+  return {
+    ...hit.result,
+    x: Math.round(hit.result.x + offset.x),
+    y: Math.round(hit.result.y + offset.y),
+    frameId,
+  };
+}
+
+async function mousePressAndHold(tabId, x, y, opts = {}) {
+  const modifiers = opts.modifiers || 0;
+  const holdMs = opts.holdMs;
+  if (await humanizeOn(tabId)) {
+    const s = human(effectiveConfig(tabId).humanize_speed, effectiveConfig(tabId).humanize_seed);
+    const from = cursorByTab.get(tabId) || { x: Math.max(0, x - 220), y: Math.max(0, y - 160) };
+    await dispatchPlan(
+      tabId,
+      humanize.planPressAndHold(s, from, { x, y }, { holdMs, targetSize: opts.targetSize }),
+      modifiers
+    );
+    return;
+  }
+  await dispatchMouse(tabId, "mouseMoved", x, y, { modifiers });
+  if (await isBrave()) await sleep(50);
+  await dispatchMouse(tabId, "mousePressed", x, y, { button: "left", clickCount: 1, modifiers });
+  await sleep(holdMs);
+  await dispatchMouse(tabId, "mouseReleased", x, y, { button: "left", clickCount: 1, modifiers });
+  cursorByTab.set(tabId, { x, y });
+}
+
 async function mouseClick(tabId, x, y, opts = {}) {
   const button = opts.button || "left";
   const clickCount = opts.clickCount || 1;
@@ -1421,7 +1618,7 @@ const toolHandlers = {
     // point, so an after-the-fact test would describe the consequence rather
     // than the target. For a drag the meaningful point is where the grab
     // happens, not where it is released.
-    const HIT_PROBED = ["left_click", "right_click", "double_click", "triple_click", "hover", "scroll"];
+    const HIT_PROBED = ["left_click", "right_click", "double_click", "triple_click", "hover", "scroll", "press_and_hold"];
     let hitNote = "";
     if (args.ref && coordinate) {
       // Resolving the ref already scrolled it into view and hit-tested the
@@ -1479,6 +1676,42 @@ const toolHandlers = {
         if (!coordinate) return { content: [{ type: "text", text: "coordinate is required for left_click" }] };
         await mouseClick(tabId, coordinate[0], coordinate[1], { modifiers });
         return { content: [{ type: "text", text: `Clicked at (${coordinate[0]}, ${coordinate[1]})${hitNote}` }] };
+      }
+
+      case "press_and_hold": {
+        // A press-and-hold captcha (the "PRESS & HOLD" pill) ignores a click:
+        // the button has to stay down for several seconds. duration is seconds,
+        // default 8, capped at the same 30s ceiling as `wait`.
+        const requested = args.duration == null ? 8 : Number(args.duration);
+        const holdSec = Math.min(30, Math.max(1, Number.isFinite(requested) ? requested : 8));
+        const holdMs = Math.round(holdSec * 1000);
+        let x;
+        let y;
+        let how;
+        let targetSize = 48;
+        let note = hitNote;
+        if (coordinate) {
+          x = coordinate[0];
+          y = coordinate[1];
+          how = "at the given point";
+        } else {
+          const found = await locatePressHold(tabId);
+          if (!found) {
+            return { content: [{ type: "text", text: "No press-and-hold button found in the page. If you can see a PRESS & HOLD control, pass its coordinate (or a ref) and call press_and_hold again." }] };
+          }
+          if (found.unmapped) {
+            return { content: [{ type: "text", text: "A press-and-hold button was found inside a frame, but its position on the page could not be mapped. Pass coordinate from a screenshot." }] };
+          }
+          x = found.x;
+          y = found.y;
+          targetSize = Math.max(found.width || 0, found.height || 0) || 48;
+          how = found.text ? `on "${found.text}"` : "on the press-and-hold button";
+          const probe = await probeHit(tabId, x, y);
+          note = hitNote_(probe);
+          dbg("hit", `press_and_hold @(${x},${y}) ${formatHit(probe)}`, { tab: tabId, x, y });
+        }
+        await mousePressAndHold(tabId, x, y, { modifiers, holdMs, targetSize });
+        return { content: [{ type: "text", text: `Held the mouse button for ${holdSec}s ${how} at (${x}, ${y})${note}` }] };
       }
 
       // Hidden diagnostic (not in the tool schema): serially times every CDP
