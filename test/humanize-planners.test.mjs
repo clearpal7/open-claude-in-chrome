@@ -1,4 +1,4 @@
-import { createSession, planClick, planHover, planDrag, planType, planKey, sampleInBox } from "../extension/humanize/index.js";
+import { createSession, planClick, planHover, planDrag, planType, planKey, planPressAndHold, sampleInBox } from "../extension/humanize/index.js";
 let fail = 0;
 const ok = (c, m) => { console.log((c ? "  PASS " : "  FAIL ") + m); if (!c) fail++; };
 
@@ -75,6 +75,17 @@ console.log("== tiny target still safe ==");
     if(p.x<rect.x||p.x>rect.x+rect.width||p.y<rect.y||p.y>rect.y+rect.height) inside=false; }
   ok(inside, "8x8px target: 300 samples all inside"); }
 
+console.log("== press-and-hold stays down for the full duration, without drifting ==");
+{ const s=createSession(4); const plan=planPressAndHold(s,{x:10,y:10},{x:300,y:240},{holdMs:8000});
+  const d=plan.find(p=>p.k==="down"), u=plan.find(p=>p.k==="up");
+  ok(d.x===300&&d.y===240&&u.x===300&&u.y===240, "press and release on the same point");
+  const between=plan.slice(plan.indexOf(d)+1, plan.indexOf(u));
+  ok(!between.some(p=>p.k==="move"), "no cursor motion while the button is held");
+  const held=between.filter(p=>p.k==="sleep").reduce((a,p)=>a+p.ms,0);
+  ok(held===8000, `hold is exactly 8000ms (got ${held})`);
+  ok(plan.slice(0, plan.indexOf(d)).some(p=>p.k==="move"), "still approaches before pressing");
+  ok(plan.filter(p=>p.k==="down").length===1 && plan.filter(p=>p.k==="up").length===1, "one press and one release"); }
+
 console.log("== drag: press at start, release at end, curve between ==");
 { const s=createSession(6); const plan=planDrag(s,{x:0,y:0},{x:100,y:100},{x:400,y:250});
   const d=plan.find(p=>p.k==="down"), u=plan.find(p=>p.k==="up");
@@ -109,6 +120,15 @@ console.log("== sessions differ from one another (persona) ==");
   ok(movesMonotonic, "path sample count is non-decreasing across the tiers");
   ok(rows.every(r => r.moves >= 3), `even the fastest tier MOVES before clicking (min ${Math.min(...rows.map(r=>r.moves))} samples, not zero)`);
   ok(rows.every(r => r.landsOn), "every tier still lands exactly on the target");
+
+  ok(["fastest","fast","natural","relaxed"].every(tier => {
+    const p = planPressAndHold(mk(3, tier), from, to, { holdMs: 5000 });
+    const d = p.findIndex(x => x.k === "down");
+    const u = p.findIndex(x => x.k === "up");
+    const held = p.slice(d + 1, u).filter(x => x.k === "sleep").reduce((a, x) => a + x.ms, 0);
+    return held === 5000 && p[d].x === to.x && p[d].y === to.y && p[u].x === to.x && p[u].y === to.y
+      && !p.slice(d + 1, u).some(x => x.k === "move");
+  }), "press-and-hold duration stays wall-clock at every speed tier");
 
   // typing text must stay byte-identical at every tier
   const txt = "user@example.com";

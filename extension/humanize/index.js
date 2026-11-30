@@ -153,6 +153,24 @@ export function planClick(s, from, to, opts = {}) {
 }
 
 /**
+ * Move to a point and hold the button down for `holdMs` of wall-clock time.
+ *
+ * A press-and-hold captcha measures the time between press and release, and
+ * fails if the pointer leaves the control while the button is down. The
+ * approach is a normal human path; the hold itself is still, and `holdMs` is
+ * NOT scaled by the speed tier — the widget is timing real seconds.
+ */
+export function planPressAndHold(s, from, to, opts = {}) {
+  const { button = "left", holdMs = 8000, targetSize = 48 } = opts;
+  const plan = moveSteps(s, from, to, targetSize);
+  plan.push({ k: "sleep", ms: t(s, s.rng.delay(90, 1.3, 40, 280)) });
+  plan.push({ k: "down", x: to.x, y: to.y, button, clickCount: 1 });
+  plan.push({ k: "sleep", ms: Math.max(0, Math.round(holdMs)) });
+  plan.push({ k: "up", x: to.x, y: to.y, button, clickCount: 1 });
+  return plan;
+}
+
+/**
  * Move to a point and stop. No tremor while parked: a hover exists to hold a
  * state (tooltip, menu), and jitter near an element edge can cross the
  * boundary, fire mouseleave and dismiss the very thing being hovered. The
