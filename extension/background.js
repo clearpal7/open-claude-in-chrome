@@ -15,6 +15,22 @@ const NATIVE_HOST_NAME = "com.anthropic.open_claude_in_chrome";
 let nativePort = null;
 let tabGroupId = null;
 let tabGroupTabs = new Set();
+// Tabs created with tabs_create_mcp({ ownWindow: true }). A tab group lives in
+// exactly one window, so a tab that gets its own window cannot also be in the
+// MCP group; these are tracked by id instead. Persisted to storage.session so a
+// service-worker restart does not orphan them (tab ids are stable for the
+// browser session, which is also the lifetime of storage.session).
+let ownWindowTabs = new Set();
+const OWN_TABS_KEY = "mcp_own_window_tabs";
+function persistOwnWindowTabs() {
+  try { chrome.storage.session.set({ [OWN_TABS_KEY]: [...ownWindowTabs] }); } catch {}
+}
+const ownTabsHydrated = (async () => {
+  try {
+    const got = await chrome.storage.session.get(OWN_TABS_KEY);
+    for (const id of got?.[OWN_TABS_KEY] || []) ownWindowTabs.add(id);
+  } catch {}
+})();
 
 // --- Per-call timing forensics -------------------------------------------
 // Ring buffer of tool-call timings, persisted to chrome.storage.session so a
@@ -306,6 +322,8 @@ async function isInGroup(tabId) {
   // Always check live state — in-memory tabGroupTabs can be stale after service worker restart
   try {
     const tab = await chrome.tabs.get(tabId);
+    await ownTabsHydrated;
+    if (ownWindowTabs.has(tabId)) return true;
     if (tab.groupId !== -1) {
       // Recover tabGroupId if we lost it (service worker restart)
       if (tabGroupId === null) {
@@ -351,6 +369,17 @@ async function ensureAttached(tabId) {
   const attach = (async () => {
     await chrome.debugger.attach({ tabId }, "1.3");
     attachedTabs.set(tabId, { enabledDomains: new Set() });
+    // A detach (DevTools opened, worker restarted) drops Network.setBlockedURLs
+    // with it; put the tab's rules back so it does not quietly start loading
+    // everything again.
+    const blocked = blockedUrlsByTab.get(tabId);
+    if (blocked && blocked.length) {
+      try {
+        await chrome.debugger.sendCommand({ tabId }, "Network.enable", {});
+        attachedTabs.get(tabId).enabledDomains.add("Network");
+        await chrome.debugger.sendCommand({ tabId }, "Network.setBlockedURLs", { urls: blocked });
+      } catch {}
+    }
   // No device-metrics emulation here. Screenshots get CSS-pixel framing from an
   // explicit capture clip instead (see takeScreenshot), which is more direct and
   // touches nothing about the page — no re-layout, no resize handlers fired.
@@ -459,6 +488,8 @@ function cdpDetail(method, p) {
 // Clean up when tab is closed
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabGroupTabs.delete(tabId);
+  if (ownWindowTabs.delete(tabId)) persistOwnWindowTabs();
+  blockedUrlsByTab.delete(tabId);
   if (attachedTabs.has(tabId)) {
     try { chrome.debugger.detach({ tabId }); } catch {}
     attachedTabs.delete(tabId);
@@ -485,6 +516,12 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 // --- CDP event listeners for console and network ---
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
+
+  if (method === "Page.frameNavigated" || method === "Page.domContentEventFired") onNavEvent(tabId, method, params || {});
+  if (method === "Network.loadingFinished") {
+    const rec = networkByRequestId.get(tabId)?.get(params.requestId);
+    if (rec) rec.finished = true;
+  }
 
   if (method === "Console.messageAdded" && params.message) {
     const msgs = consoleMessages.get(tabId) || [];
@@ -561,6 +598,7 @@ function recordNetworkEvent(tabId, requestId, makeRecord) {
   }
 
   const record = makeRecord(null);
+  record.requestId = requestId; // lets read_network_response fetch the body later
   reqs.push(record);
   byId.set(requestId, record);
 
@@ -1418,7 +1456,136 @@ function dbg(kind, detail, extra) {
 }
 
 // --- Tool handlers ---
+// --- navigate milestones (commit / domcontentloaded) ---
+// One waiter per tab at a time. A top-frame Page.frameNavigated is the commit;
+// Page.domContentEventFired only counts once that commit has been seen, so a
+// DOMContentLoaded that belongs to the page we are leaving cannot satisfy it.
+const navWaiters = new Map(); // tabId -> { want, committed, resolve }
+function armNavWaiter(tabId, want) {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  const w = { want, committed: false, resolve };
+  navWaiters.set(tabId, w);
+  return { promise, cancel: () => { if (navWaiters.get(tabId) === w) navWaiters.delete(tabId); } };
+}
+function onNavEvent(tabId, method, params) {
+  const w = navWaiters.get(tabId);
+  if (!w) return;
+  if (method === "Page.frameNavigated" && params.frame && !params.frame.parentId) {
+    w.committed = true;
+    if (w.want === "commit") { navWaiters.delete(tabId); w.resolve(); }
+  } else if (method === "Page.domContentEventFired" && w.committed) {
+    navWaiters.delete(tabId);
+    w.resolve();
+  }
+}
+
+// --- request blocking + response capture ---
+// Patterns handed to Network.setBlockedURLs, per tab. Kept so a re-attach (the
+// debugger detaches when DevTools is opened, or the worker restarts) can put
+// them back instead of silently loading everything again.
+const blockedUrlsByTab = new Map(); // tabId -> string[]
+// What a page does not need in order to be READ: images, fonts, media, and the
+// usual ad / analytics hosts. Stylesheets and scripts stay — pages build their
+// content with them.
+const LIGHT_BLOCKLIST = [
+  "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.avif", "*.ico", "*.svg",
+  "*.png?*", "*.jpg?*", "*.jpeg?*", "*.gif?*", "*.webp?*", "*.avif?*",
+  "*.woff", "*.woff2", "*.ttf", "*.otf",
+  "*.mp4", "*.webm", "*.m3u8", "*.mp3",
+  "*doubleclick.net*", "*googlesyndication.com*", "*google-analytics.com*", "*googletagmanager.com*",
+  "*googleadservices.com*", "*facebook.net*", "*connect.facebook.com*", "*criteo.*", "*adnxs.com*",
+  "*hotjar.com*", "*clarity.ms*", "*amplitude.com*", "*braze.*", "*appsflyer.com*", "*adjust.com*",
+  "*datadoghq*", "*sentry.io*", "*newrelic.com*", "*nr-data.net*",
+];
+
 const toolHandlers = {
+  async wait_for(args) {
+    const { tabId, expression } = args;
+    if (!(await isInGroup(tabId))) return { content: [{ type: "text", text: `Tab ${tabId} is not in the MCP group.` }] };
+    if (typeof expression !== "string" || !expression.trim()) return { content: [{ type: "text", text: "Error: expression is required." }] };
+    const timeoutMs = Math.min(55000, Math.max(100, Number(args.timeoutMs) || 10000));
+    const pollMs = Math.min(5000, Math.max(50, Number(args.pollMs) || 250));
+    // Polled from HERE rather than with a timer inside the page: a background
+    // tab's timers are clamped to one wake-up a second (one a minute after five
+    // minutes hidden), and a page-side loop would inherit that. Each poll is a
+    // single Runtime.evaluate, so the caller pays one round trip for the whole
+    // wait instead of one per look.
+    await ensureAttached(tabId);
+    const t0 = Date.now();
+    let polls = 0; let last = null; let lastError = null;
+    for (;;) {
+      polls++;
+      try {
+        const r = await cdp(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+        if (r.exceptionDetails) {
+          lastError = String(r.exceptionDetails.exception?.description || r.exceptionDetails.text || "exception").slice(0, 300);
+        } else {
+          lastError = null;
+          last = r.result?.value;
+          if (last) {
+            return { content: [{ type: "text", text: JSON.stringify({ ok: true, value: last, ms: Date.now() - t0, polls }) }] };
+          }
+        }
+      } catch (e) {
+        // Mid-navigation the execution context is torn down; that is "not yet",
+        // not a failure of the wait.
+        lastError = String(e && e.message).slice(0, 300);
+      }
+      if (Date.now() - t0 + pollMs > timeoutMs) break;
+      await sleep(pollMs);
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ ok: false, value: last ?? null, ms: Date.now() - t0, polls, ...(lastError ? { error: lastError } : {}) }) }] };
+  },
+
+  async set_network_rules(args) {
+    const { tabId } = args;
+    if (!(await isInGroup(tabId))) return { content: [{ type: "text", text: `Tab ${tabId} is not in the MCP group.` }] };
+    await ensureAttached(tabId);
+    await ensureDomain(tabId, "Network");
+    const urls = [
+      ...(args.preset === "light" ? LIGHT_BLOCKLIST : []),
+      ...(Array.isArray(args.blockUrls) ? args.blockUrls.filter((u) => typeof u === "string" && u).slice(0, 500) : []),
+    ];
+    await cdp(tabId, "Network.setBlockedURLs", { urls });
+    if (urls.length) blockedUrlsByTab.set(tabId, urls); else blockedUrlsByTab.delete(tabId);
+    return { content: [{ type: "text", text: urls.length
+      ? `Blocking ${urls.length} URL pattern(s) on tab ${tabId}; network capture is on. Applies to requests made from now on.`
+      : `Cleared URL blocking on tab ${tabId}; network capture is on.` }] };
+  },
+
+  async read_network_response(args) {
+    const { tabId, urlPattern } = args;
+    if (!(await isInGroup(tabId))) return { content: [{ type: "text", text: `Tab ${tabId} is not in the MCP group.` }] };
+    if (typeof urlPattern !== "string" || !urlPattern) return { content: [{ type: "text", text: "Error: urlPattern is required." }] };
+    await ensureAttached(tabId);
+    await ensureDomain(tabId, "Network");
+    const timeoutMs = Math.min(55000, Math.max(0, Number(args.timeoutMs) || 0));
+    const maxBytes = Math.min(900000, Math.max(1000, Number(args.maxBytes) || 200000));
+    const t0 = Date.now();
+    const pick = () => {
+      const reqs = (networkRequests.get(tabId) || []).filter((r) => r.finished && r.requestId && r.url.includes(urlPattern));
+      return args.first ? reqs[0] : reqs.at(-1);
+    };
+    let rec = pick();
+    while (!rec && Date.now() - t0 < timeoutMs) { await sleep(100); rec = pick(); }
+    if (!rec) {
+      return { content: [{ type: "text", text: JSON.stringify({ ok: false, ms: Date.now() - t0,
+        error: "No finished response matched. Capture only sees requests made after the Network domain was enabled on this tab: call set_network_rules (or read_network_requests) BEFORE navigating." }) }] };
+    }
+    try {
+      const got = await cdp(tabId, "Network.getResponseBody", { requestId: rec.requestId });
+      let body = got.body || "";
+      if (got.base64Encoded) { try { body = decodeURIComponent(escape(atob(body))); } catch { /* binary: leave base64 */ } }
+      const truncated = body.length > maxBytes;
+      return { content: [{ type: "text", text: JSON.stringify({ ok: true, url: rec.url, status: rec.status || null, mimeType: rec.mimeType || null,
+        ms: Date.now() - t0, bytes: body.length, truncated, body: truncated ? body.slice(0, maxBytes) : body }) }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: JSON.stringify({ ok: false, url: rec.url, ms: Date.now() - t0,
+        error: `Could not read the body (it is dropped once the page navigates away): ${String(e && e.message).slice(0, 200)}` }) }] };
+    }
+  },
+
   async tabs_context_mcp(args) {
     await ensureTabGroup(args.createIfEmpty);
     if (tabGroupId === null) {
@@ -1427,11 +1594,33 @@ const toolHandlers = {
       };
     }
     const tabs = await chrome.tabs.query({ groupId: tabGroupId });
+    // Own-window tabs are not in the group but are driven the same way.
+    await ownTabsHydrated;
+    for (const id of ownWindowTabs) {
+      try { tabs.push(await chrome.tabs.get(id)); } catch { ownWindowTabs.delete(id); }
+    }
     return formatTabContext(tabs);
   },
 
   async tabs_create_mcp(args) {
     await ensureTabGroup(true);
+    if (args && args.ownWindow) {
+      // The tab is the SELECTED tab of its own (unfocused) window. Chromium only
+      // lays out, paints and runs timers at full rate for a window's selected
+      // tab; every other tab in the group window is a background tab whose
+      // timers are clamped to 1/s (1/min after five minutes) and whose rAF is
+      // stopped. For parallel, long-running automation that is the difference
+      // between a page that renders and one that stalls.
+      const win = await chrome.windows.create({ focused: false, url: "about:blank" });
+      const tab = win.tabs[0];
+      await ownTabsHydrated;
+      ownWindowTabs.add(tab.id);
+      persistOwnWindowTabs();
+      const groupTabs = await chrome.tabs.query({ groupId: tabGroupId });
+      const result = formatTabContext([...groupTabs, tab]);
+      result.content[0].text = `Created new tab. Tab ID: ${tab.id} (own window)\n\n` + result.content[0].text;
+      return result;
+    }
     // Create the tab INSIDE the MCP group's own window and do NOT select it:
     // automation must never yank the operator away from what they are looking
     // at. Without windowId the tab lands in whatever window is currently
@@ -1498,7 +1687,10 @@ const toolHandlers = {
       }
     }
     await chrome.tabs.remove(inGroup);
-    for (const id of inGroup) tabGroupTabs.delete(id);
+    for (const id of inGroup) {
+      tabGroupTabs.delete(id);
+      if (ownWindowTabs.delete(id)) persistOwnWindowTabs();
+    }
 
     // Closing the last tab in the group also closes the window; the group
     // becomes invalid. Reflect that in the response so the model doesn't
@@ -1536,6 +1728,21 @@ const toolHandlers = {
   async navigate(args) {
     const { url, tabId } = args;
     if (!(await isInGroup(tabId))) return { content: [{ type: "text", text: `Tab ${tabId} is not in the MCP group.` }] };
+    const waitUntil = ["commit", "domcontentloaded", "load"].includes(args.waitUntil) ? args.waitUntil : "load";
+    const navTimeout = Math.min(30000, Math.max(500, Number(args.timeoutMs) || 10000));
+    // The early milestones come from CDP, so the debugger has to be attached
+    // and the Page domain enabled BEFORE the navigation starts or the event is
+    // already gone. The default ("load") keeps the old path and attaches nothing.
+    let navWait = null;
+    if (waitUntil !== "load") {
+      try {
+        await ensureAttached(tabId);
+        await ensureDomain(tabId, "Page");
+        navWait = armNavWaiter(tabId, waitUntil);
+      } catch {
+        navWait = null; // fall back to waiting for load
+      }
+    }
 
     if (url === "back") {
       await chrome.tabs.goBack(tabId);
@@ -1557,26 +1764,59 @@ const toolHandlers = {
       await chrome.tabs.update(tabId, { url: targetUrl });
     }
 
-    // Wait for page load — short timeout to avoid service worker idle kill
-    // If the page takes longer, the caller can use screenshot/wait to check
+    // Wait for the requested milestone. "load" (tab status complete) is the
+    // default; pages that keep an ad or tracker request open never reach it and
+    // burn the whole timeout, which is why callers that only need the DOM can
+    // ask for "domcontentloaded" or "commit" instead.
+    let reached = null;
     await new Promise((resolve) => {
+      let done = false;
+      const finish = (why) => {
+        if (done) return;
+        done = true;
+        reached = why;
+        chrome.tabs.onUpdated.removeListener(listener);
+        clearTimeout(timer);
+        if (navWait) navWait.cancel();
+        resolve();
+      };
+      // Second source for the early milestones, independent of CDP events. A
+      // brand-new tab sits on the New Tab Page, and leaving it swaps the renderer
+      // process: the Page.* events for that first navigation never arrive on the
+      // session that was listening, and the call used to burn its whole timeout.
+      // The tabs API still reports the commit (the URL changes), and from there
+      // document.readyState can simply be asked for.
+      let committedByTabs = false;
+      const pollReady = async () => {
+        while (!done) {
+          try {
+            const r = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+              expression: "location.href !== 'about:blank' && document.readyState", returnByValue: true,
+            });
+            const state = r && r.result && r.result.value;
+            if (state === "interactive" || state === "complete") return finish(waitUntil);
+          } catch {}
+          await sleep(100);
+        }
+      };
       const listener = (updatedTabId, info) => {
-        if (updatedTabId === tabId && info.status === "complete") {
-          chrome.tabs.onUpdated.removeListener(listener);
-          resolve();
+        if (updatedTabId !== tabId) return;
+        if (info.status === "complete") return finish("load");
+        if (waitUntil !== "load" && !committedByTabs && info.url) {
+          committedByTabs = true;
+          if (waitUntil === "commit") return finish("commit");
+          pollReady();
         }
       };
       chrome.tabs.onUpdated.addListener(listener);
-      // 10s max — enough for most pages, avoids service worker timeout
-      setTimeout(() => {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }, 10000);
+      if (navWait) navWait.promise.then(() => finish(waitUntil));
+      // 10s by default — enough for most pages, avoids service worker timeout
+      const timer = setTimeout(() => finish("timeout"), navTimeout);
     });
 
     const tab = await chrome.tabs.get(tabId);
     const tabs = await chrome.tabs.query({ groupId: tabGroupId });
-    const loading = tab.status !== "complete" ? " (still loading)" : "";
+    const loading = tab.status !== "complete" ? (reached === "timeout" ? " (still loading)" : ` (returned at ${reached}, still loading)`) : "";
     const text = `Navigated to ${tab.url}${loading}.\n## Pages\n` +
       tabs.map((t, i) => `${i + 1}: ${t.url}${t.id === tabId ? " [selected]" : ""}`).join("\n");
 

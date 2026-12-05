@@ -149,6 +149,12 @@ export function watchParent(onOrphaned) {
 
     const ppid = process.ppid;
 
+    // Started by PID 1 itself — the ordinary case in a container, where the
+    // one process the image runs IS init. "ppid is 1" then describes a healthy
+    // parent, not an orphan, and it cannot die without taking us with it. Before
+    // this check such a server reaped itself on the first tick, 30 seconds in.
+    if (initialPpid <= 1) return;
+
     // POSIX reparents orphans to init, which is unambiguous and free.
     if (ppid <= 1) return orphaned("reparented to init");
     // A changed ppid means the original parent died and we were reparented.

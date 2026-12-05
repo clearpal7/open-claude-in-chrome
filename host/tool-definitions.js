@@ -1,4 +1,4 @@
-// The 25 open-claude-in-chrome tool definitions, extracted as data so both
+// The open-claude-in-chrome tool definitions, extracted as data so both
 // the standard stdio MCP server (host/mcp-server.js) and the codemode +
 // hybrid servers can register them without duplicating the schemas.
 //
@@ -27,7 +27,57 @@ export const TOOLS = [
     name: "tabs_create_mcp",
     description:
       "Creates a new empty tab in the MCP tab group. CRITICAL: You must get the context using tabs_context_mcp at least once before using other browser automation tools so you know what tabs exist.",
-    paramShape: {}
+    paramShape: {
+      ownWindow: z
+        .boolean()
+        .optional()
+        .describe(
+          "Give the tab its own (unfocused) window instead of adding it to the MCP group window. Chromium throttles every tab that is not the selected tab of its window (timers 1/s, no rendering), so use this when driving several tabs in parallel or for long-running automation. Default false."
+        )
+    }
+  },
+  {
+    name: "wait_for",
+    description:
+      "Wait until a JavaScript expression evaluated in the page becomes truthy, then return its value. One call replaces a poll loop of javascript_tool calls: the extension re-evaluates the expression itself (unaffected by background-tab timer throttling) and survives navigations in between. Returns JSON {ok, value, ms, polls}; ok is false on timeout, with the last value and error if any.",
+    paramShape: {
+      tabId: z.number().describe("Tab ID to wait in. Must be a tab in the current group."),
+      expression: z
+        .string()
+        .describe(
+          "Expression evaluated in the page; the wait ends when it is truthy and that value is returned (must be JSON-serialisable). Example: document.querySelectorAll('.result').length > 0 && document.body.innerText.slice(0, 20000)"
+        ),
+      timeoutMs: z.number().optional().describe("Give up after this long. Default 10000, max 55000."),
+      pollMs: z.number().optional().describe("How often to re-evaluate. Default 250, min 50.")
+    }
+  },
+  {
+    name: "set_network_rules",
+    description:
+      "Block requests on a tab by URL pattern and turn on network capture for it. Blocking images, fonts, media and ad/analytics hosts makes heavy pages load faster and use far less CPU and memory when the goal is to read them. Call BEFORE navigate. Calling again replaces the previous patterns; call with no patterns to clear.",
+    paramShape: {
+      tabId: z.number().describe("Tab ID to apply the rules to. Must be a tab in the current group."),
+      preset: z
+        .enum(["light"])
+        .optional()
+        .describe('"light" blocks images, fonts, media and common ad/analytics hosts; scripts and stylesheets still load.'),
+      blockUrls: z
+        .array(z.string())
+        .optional()
+        .describe("Extra URL patterns to block ('*' wildcards), e.g. ['*.png', '*tracker.example.com*'].")
+    }
+  },
+  {
+    name: "read_network_response",
+    description:
+      "Return the BODY of a finished network response whose URL contains urlPattern (the most recent match), optionally waiting for it. Use it to read the JSON a page fetched instead of scraping the rendered text. Capture only sees requests made after network capture was enabled on the tab, so call set_network_rules (or read_network_requests) before navigating. Returns JSON {ok, url, status, mimeType, bytes, truncated, body}.",
+    paramShape: {
+      tabId: z.number().describe("Tab ID to read from. Must be a tab in the current group."),
+      urlPattern: z.string().describe("Substring the response URL must contain, e.g. '/api/search'."),
+      timeoutMs: z.number().optional().describe("Wait up to this long for a matching response to finish. Default 0 (do not wait), max 55000."),
+      maxBytes: z.number().optional().describe("Truncate the body to this many characters. Default 200000, max 900000."),
+      first: z.boolean().optional().describe("Return the first match instead of the most recent.")
+    }
   },
   {
     name: "debug_timings",
@@ -71,7 +121,14 @@ export const TOOLS = [
         .number()
         .describe(
           "Tab ID to navigate. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID."
-        )
+        ),
+      waitUntil: z
+        .enum(["load", "domcontentloaded", "commit"])
+        .optional()
+        .describe(
+          'When to return. "load" (default) waits for the page to finish loading, which pages with long-lived ad or tracker requests may never do. "domcontentloaded" returns once the DOM is parsed; "commit" as soon as the navigation commits. Pair the early ones with wait_for.'
+        ),
+      timeoutMs: z.number().optional().describe("Longest to wait for that milestone. Default 10000, max 30000.")
     }
   },
   {
