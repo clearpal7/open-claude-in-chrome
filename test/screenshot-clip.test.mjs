@@ -34,7 +34,8 @@ const cdp = async (tabId, method, params) => {
 
 const takeScreenshot = compile(
   "",
-  { ensureAttached: async () => {}, cdp, dbg: () => {}, screenshotStore: new Map() },
+  // chrome.debugger present = the Chromium path (#59 added a Firefox branch when it is absent)
+  { ensureAttached: async () => {}, cdp, dbg: () => {}, screenshotStore: new Map(), chrome: { debugger: {} } },
   `(${extractFunction("takeScreenshot")})`
 );
 

@@ -16,7 +16,7 @@ const cdp = async (tabId, method, params) => calls.push({ fn: "cdp", method, ...
 
 const dispatchPlan = compile(
   "",
-  { ensureAttached, sleep, dispatchMouse, sendMouseEvent, cdp, cursorByTab },
+  { ensureAttached, sleep, dispatchMouse, sendMouseEvent, cdp, cursorByTab, chrome: { debugger: {} } }, // Chromium path (#59 Firefox branch)
   `(${extractFunction("dispatchPlan")})`
 );
 
